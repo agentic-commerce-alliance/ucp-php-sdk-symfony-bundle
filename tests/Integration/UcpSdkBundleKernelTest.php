@@ -20,11 +20,15 @@ use Symfony\Component\HttpKernel\Kernel;
 use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
 use Symfony\Component\Routing\RouterInterface;
 use Ucp\Sdk\Config\RuntimeConfig;
+use Ucp\Sdk\Domain\Capability\BuyerIdentity;
 use Ucp\Sdk\Domain\Capability\LoyaltyEnrichmentRequest;
 use Ucp\Sdk\Domain\Capability\LoyaltyMembership;
 use Ucp\Sdk\Domain\Capability\OAuthAuthorizationDecision;
 use Ucp\Sdk\Domain\Capability\OAuthAuthorizationRequest;
+use Ucp\Sdk\Domain\Capability\OAuthClientCredentials;
 use Ucp\Sdk\Domain\Capability\OAuthGrant;
+use Ucp\Sdk\Domain\Capability\OAuthRefreshRequest;
+use Ucp\Sdk\Domain\Capability\OAuthRevocationRequest;
 use Ucp\Sdk\Domain\Capability\OAuthServerMetadata;
 use Ucp\Sdk\Domain\Capability\OAuthTokenResponse;
 use Ucp\Sdk\Domain\Capability\PermalinkIntent;
@@ -46,6 +50,8 @@ use Ucp\Sdk\Domain\Profile\PlatformProfile;
 use Ucp\Sdk\Domain\Profile\ProfileEntity;
 use Ucp\Sdk\Domain\Security\AgentKeyDirectory;
 use Ucp\Sdk\Domain\Security\ManagedSigningKey;
+use Ucp\Sdk\Enum\OAuthClientAuthMethod;
+use Ucp\Sdk\Enum\OAuthRevocationOutcome;
 use Ucp\Sdk\Enum\SignatureAlgorithm;
 use Ucp\Sdk\Enum\UcpCapability;
 use Ucp\Sdk\Enum\UcpProtocolVersion;
@@ -60,6 +66,8 @@ use Ucp\Sdk\Provider\CheckoutProviderInterface;
 use Ucp\Sdk\Provider\Extension\CheckoutAp2KeysInterface;
 use Ucp\Sdk\Provider\IdentityLinkingAuthorizationInterface;
 use Ucp\Sdk\Provider\IdentityLinkingProviderInterface;
+use Ucp\Sdk\Provider\IdentityLinkingRefreshInterface;
+use Ucp\Sdk\Provider\IdentityLinkingTokenVerifierInterface;
 use Ucp\Sdk\Provider\LoyaltyProviderInterface;
 use Ucp\Sdk\Provider\PermalinkProviderInterface;
 use Ucp\Sdk\Repository\ManagedSigningKeyRepositoryInterface;
@@ -186,6 +194,70 @@ final class UcpSdkBundleKernelTest extends TestCase
         self::assertSame('cart_1', $payload['id']);
         self::assertIsArray($payload['ucp']);
         self::assertSame('2026-08-25', $payload['ucp']['version']);
+    }
+
+    #[Test]
+    public function aGatedOperationChallengesARequestWithoutAUserIdentityToken(): void
+    {
+        $agentKey = (new DefaultSigningKeyManager())->generate('agent-1', SignatureAlgorithm::Es256);
+        $kernel = $this->bootKernel(['agent_public_jwk' => (new DefaultSigningKeyManager())->toPublicKey($agentKey)->toJwk(), 'trust_local_proxy' => true, 'identity_linking' => true, 'gate_cart' => true, 'token_verifier' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $response = $kernel->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey));
+
+        self::assertSame(401, $response->getStatusCode(), (string) $response->getContent());
+        self::assertSame('Bearer realm="https://shop.example", resource_metadata="https://shop.example/.well-known/oauth-protected-resource"', $response->headers->get('WWW-Authenticate'));
+        self::assertStringContainsString('"identity_required"', (string) $response->getContent());
+    }
+
+    #[Test]
+    public function aGatedOperationRefusesAnInvalidTokenAndATokenWithoutTheScope(): void
+    {
+        $agentKey = (new DefaultSigningKeyManager())->generate('agent-1', SignatureAlgorithm::Es256);
+        $kernel = $this->bootKernel(['agent_public_jwk' => (new DefaultSigningKeyManager())->toPublicKey($agentKey)->toJwk(), 'trust_local_proxy' => true, 'identity_linking' => true, 'gate_cart' => true, 'token_verifier' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $invalid = $kernel->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, 'nonce-1', ['authorization' => 'Bearer forged']));
+        self::assertSame(401, $invalid->getStatusCode(), (string) $invalid->getContent());
+        self::assertSame('Bearer realm="https://shop.example", error="invalid_token", error_description="The access token is invalid, expired, or cannot be verified.", resource_metadata="https://shop.example/.well-known/oauth-protected-resource"', $invalid->headers->get('WWW-Authenticate'));
+
+        $narrow = $kernel->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, 'nonce-2', ['authorization' => 'Bearer order-token']));
+        self::assertSame(403, $narrow->getStatusCode(), (string) $narrow->getContent());
+        self::assertSame('Bearer realm="https://shop.example", error="insufficient_scope", scope="dev.ucp.shopping.cart:manage", resource_metadata="https://shop.example/.well-known/oauth-protected-resource"', $narrow->headers->get('WWW-Authenticate'));
+        self::assertStringContainsString('"insufficient_scope"', (string) $narrow->getContent());
+
+        $granted = $kernel->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, 'nonce-3', ['authorization' => 'Bearer cart-token']));
+        self::assertSame(201, $granted->getStatusCode(), (string) $granted->getContent());
+    }
+
+    #[Test]
+    public function aGatedOperationFailsClosedWithoutATokenVerifier(): void
+    {
+        $agentKey = (new DefaultSigningKeyManager())->generate('agent-1', SignatureAlgorithm::Es256);
+        $kernel = $this->bootKernel(['agent_public_jwk' => (new DefaultSigningKeyManager())->toPublicKey($agentKey)->toJwk(), 'trust_local_proxy' => true, 'identity_linking' => true, 'gate_cart' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $response = $kernel->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, headers: ['authorization' => 'Bearer cart-token']));
+
+        self::assertSame(401, $response->getStatusCode(), (string) $response->getContent());
+        self::assertStringContainsString('error="invalid_token"', (string) $response->headers->get('WWW-Authenticate'));
+    }
+
+    #[Test]
+    public function anUngatedOperationVerifiesAPresentedTokenOnlyWhenAVerifierExists(): void
+    {
+        $agentKey = (new DefaultSigningKeyManager())->generate('agent-1', SignatureAlgorithm::Es256);
+        $jwk = (new DefaultSigningKeyManager())->toPublicKey($agentKey)->toJwk();
+
+        $verifying = $this->bootKernel(['agent_public_jwk' => $jwk, 'trust_local_proxy' => true, 'identity_linking' => true, 'token_verifier' => true]);
+        $this->bootstrapAndGenerateKey($verifying);
+        $forged = $verifying->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, headers: ['authorization' => 'Bearer forged']));
+        self::assertSame(401, $forged->getStatusCode(), (string) $forged->getContent());
+
+        $ignoring = $this->bootKernel(['agent_public_jwk' => $jwk, 'trust_local_proxy' => true, 'identity_linking' => true]);
+        $this->bootstrapAndGenerateKey($ignoring);
+        $ignored = $ignoring->handle($this->proxiedCartRequestSignedFor('https://shop.example/de/ucp/v1/carts', $agentKey, headers: ['authorization' => 'Bearer forged']));
+        self::assertSame(201, $ignored->getStatusCode(), (string) $ignored->getContent());
     }
 
     #[Test]
@@ -662,6 +734,7 @@ final class UcpSdkBundleKernelTest extends TestCase
             'grant_type' => 'authorization_code',
             'code' => $query['code'],
             'client_id' => 'agent',
+            'client_secret' => 'secret-of-agent',
             'redirect_uri' => 'https://agent.example/cb',
             'code_verifier' => $verifier,
         ];
@@ -669,7 +742,7 @@ final class UcpSdkBundleKernelTest extends TestCase
         self::assertSame(200, $token->getStatusCode(), (string) $token->getContent());
         self::assertTrue($token->headers->hasCacheControlDirective('no-store'));
         self::assertSame(
-            ['access_token' => 'token-for-buyer-1', 'token_type' => 'Bearer', 'expires_in' => 600],
+            ['access_token' => 'token-for-buyer-1-to-agent', 'token_type' => 'Bearer', 'expires_in' => 600],
             json_decode((string) $token->getContent(), true, 512, \JSON_THROW_ON_ERROR),
         );
 
@@ -798,25 +871,25 @@ final class UcpSdkBundleKernelTest extends TestCase
         $this->assertOAuthError(
             $this->tokenRequest($kernel, ['grant_type' => 'refresh_token']),
             'unsupported_grant_type',
-            'Only grant_type=authorization_code is supported.',
+            'grant_type must be one of: authorization_code.',
         );
         $this->assertOAuthError(
-            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'code_verifier' => $verifier]),
+            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'client_secret' => 'secret-of-agent', 'code_verifier' => $verifier]),
             'invalid_request',
-            'code, client_id, redirect_uri, and code_verifier are required.',
+            'code, redirect_uri, and code_verifier are required.',
         );
         $this->assertOAuthError(
-            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'other-agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => $verifier]),
+            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'other-agent', 'client_secret' => 'secret-of-other-agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => $verifier]),
             'invalid_grant',
             'Authorization code is invalid, expired, or already used.',
         );
         $this->assertOAuthError(
-            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'redirect_uri' => 'https://attacker.example/cb', 'code_verifier' => $verifier]),
+            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'client_secret' => 'secret-of-agent', 'redirect_uri' => 'https://attacker.example/cb', 'code_verifier' => $verifier]),
             'invalid_grant',
             'redirect_uri does not match the authorization request.',
         );
         $this->assertOAuthError(
-            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => 'not-the-verifier-not-the-verifier-not-the-verifier']),
+            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => $this->authorizationCode($kernel, $challenge), 'client_id' => 'agent', 'client_secret' => 'secret-of-agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => 'not-the-verifier-not-the-verifier-not-the-verifier']),
             'invalid_grant',
             'PKCE code_verifier verification failed.',
         );
@@ -825,7 +898,7 @@ final class UcpSdkBundleKernelTest extends TestCase
         self::assertInstanceOf(OAuthStateRepositoryInterface::class, $states);
         $states->save(new OAuthStateRecord('code-without-subject', 'agent', '{"challenge":"abc","redirect_uri":"https://agent.example/cb"}', null, time() + 60));
         $this->assertOAuthError(
-            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => 'code-without-subject', 'client_id' => 'agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => $verifier]),
+            $this->tokenRequest($kernel, ['grant_type' => 'authorization_code', 'code' => 'code-without-subject', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => $verifier]),
             'invalid_grant',
             'Authorization code is invalid, expired, or already used.',
         );
@@ -843,6 +916,7 @@ final class UcpSdkBundleKernelTest extends TestCase
             'grant_type' => 'authorization_code',
             'code' => $code,
             'client_id' => 'agent',
+            'client_secret' => 'secret-of-agent',
             'redirect_uri' => 'https://agent.example/cb',
             'code_verifier' => $verifier,
         ], \JSON_THROW_ON_ERROR)));
@@ -851,6 +925,207 @@ final class UcpSdkBundleKernelTest extends TestCase
         $tokenData = json_decode((string) $token->getContent(), true, 512, \JSON_THROW_ON_ERROR);
         self::assertIsArray($tokenData);
         self::assertSame('dev.ucp.shopping.order:read', $tokenData['scope']);
+    }
+
+    #[Test]
+    public function oauthTokenEndpointAcceptsTheAdvertisedClientAuthenticationMethods(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+        $verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+        $redeem = ['grant_type' => 'authorization_code', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => $verifier];
+
+        $basic = $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/token', 'POST', $redeem + [
+            'code' => $this->authorizationCode($kernel, PkceVerifier::challengeFor($verifier)),
+        ], [], [], ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('agent:secret-of-agent')]));
+        self::assertSame(200, $basic->getStatusCode(), (string) $basic->getContent());
+
+        $jwt = $this->tokenRequest($kernel, $redeem + [
+            'code' => $this->authorizationCode($kernel, PkceVerifier::challengeFor($verifier)),
+            'client_assertion_type' => 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+            'client_assertion' => 'assertion-of-agent',
+        ]);
+        self::assertSame(200, $jwt->getStatusCode(), (string) $jwt->getContent());
+        $jwtData = json_decode((string) $jwt->getContent(), true, 512, \JSON_THROW_ON_ERROR);
+        self::assertIsArray($jwtData);
+        self::assertSame('token-for-buyer-1-to-agent', $jwtData['access_token']);
+    }
+
+    #[Test]
+    public function oauthTokenEndpointRefusesAClientThatDoesNotAuthenticate(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+        $redeem = ['grant_type' => 'authorization_code', 'code' => 'unused', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => 'unused'];
+
+        $this->assertOAuthError($this->tokenRequest($kernel, $redeem), 'invalid_client', 'Client authentication is required.', 401);
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_id' => 'agent']),
+            'invalid_client',
+            'Client authentication method none is not supported.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_id' => 'agent', 'client_secret' => 'wrong']),
+            'invalid_client',
+            'Client authentication failed.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_secret' => 'secret-of-agent']),
+            'invalid_client',
+            'client_id is required with client_secret.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_id' => 'other-agent', 'client_assertion_type' => 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', 'client_assertion' => 'assertion-of-agent']),
+            'invalid_client',
+            'client_id does not match the authenticated client.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_assertion_type' => 'urn:ietf:params:oauth:client-assertion-type:saml2-bearer', 'client_assertion' => 'assertion-of-agent']),
+            'invalid_client',
+            'client_assertion must be a JWT with client_assertion_type urn:ietf:params:oauth:client-assertion-type:jwt-bearer.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, $redeem + ['client_id' => 'agent', 'client_secret' => 'secret-of-agent', 'client_assertion' => 'assertion-of-agent']),
+            'invalid_request',
+            'Use exactly one client authentication method.',
+        );
+    }
+
+    #[Test]
+    public function oauthTokenEndpointRedeemsARefreshTokenThroughTheHostHook(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true, 'advertise_refresh' => true, 'oauth_refresh' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $token = $this->tokenRequest($kernel, ['grant_type' => 'refresh_token', 'refresh_token' => 'refresh-of-agent', 'scope' => 'dev.ucp.shopping.order:read', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']);
+
+        self::assertSame(200, $token->getStatusCode(), (string) $token->getContent());
+        self::assertTrue($token->headers->hasCacheControlDirective('no-store'));
+        $tokenData = json_decode((string) $token->getContent(), true, 512, \JSON_THROW_ON_ERROR);
+        self::assertIsArray($tokenData);
+        self::assertSame('refreshed-token-to-agent', $tokenData['access_token']);
+        self::assertSame('dev.ucp.shopping.order:read', $tokenData['scope']);
+    }
+
+    #[Test]
+    public function oauthTokenEndpointRejectsEachInvalidRefreshRequestWithTheMatchingError(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true, 'advertise_refresh' => true, 'oauth_refresh' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, ['grant_type' => 'refresh_token', 'refresh_token' => 'refresh-of-agent']),
+            'invalid_client',
+            'Client authentication is required.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, ['grant_type' => 'refresh_token', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']),
+            'invalid_request',
+            'refresh_token is required.',
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, ['grant_type' => 'refresh_token', 'refresh_token' => 'refresh-of-agent', 'client_id' => 'other-agent', 'client_secret' => 'secret-of-other-agent']),
+            'invalid_grant',
+            'Refresh token is invalid, expired, revoked, or was issued to another client.',
+        );
+        $this->assertOAuthError(
+            $this->tokenRequest($kernel, ['grant_type' => 'password', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']),
+            'unsupported_grant_type',
+            'grant_type must be one of: authorization_code, refresh_token.',
+        );
+    }
+
+    #[Test]
+    public function oauthTokenEndpointRefusesTheRefreshGrantWithoutTheHookOrWithoutAdvertisingIt(): void
+    {
+        $refresh = ['grant_type' => 'refresh_token', 'refresh_token' => 'refresh-of-agent', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent'];
+
+        $hookOnly = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true, 'oauth_refresh' => true]);
+        $this->bootstrapAndGenerateKey($hookOnly);
+        $this->assertOAuthError($this->tokenRequest($hookOnly, $refresh), 'unsupported_grant_type', 'grant_type must be one of: authorization_code.');
+
+        $advertisedOnly = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true, 'advertise_refresh' => true]);
+        $this->bootstrapAndGenerateKey($advertisedOnly);
+        $this->assertOAuthError($this->tokenRequest($advertisedOnly, $refresh), 'unsupported_grant_type', 'grant_type must be one of: authorization_code.');
+    }
+
+    #[Test]
+    public function oauthRevocationEndpointRevokesForTheAuthenticatedClient(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $revoked = $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/revoke', 'POST', ['token' => 'token-of-agent', 'token_type_hint' => 'refresh_token'], [], [], ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('agent:secret-of-agent')]));
+        self::assertSame(200, $revoked->getStatusCode(), (string) $revoked->getContent());
+        self::assertSame('', $revoked->getContent());
+        self::assertTrue($revoked->headers->hasCacheControlDirective('no-store'));
+
+        $unknownHint = $this->revocationRequest($kernel, ['token' => 'unknown-token', 'token_type_hint' => 'id_token', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']);
+        self::assertSame(200, $unknownHint->getStatusCode(), (string) $unknownHint->getContent());
+    }
+
+    #[Test]
+    public function oauthRevocationEndpointRejectsEachInvalidRequestWithTheMatchingError(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $this->assertOAuthError($this->revocationRequest($kernel, ['token' => 'token-of-agent']), 'invalid_client', 'Client authentication is required.', 401);
+        $this->assertOAuthError(
+            $this->revocationRequest($kernel, ['token' => 'token-of-agent', 'client_id' => 'agent', 'client_secret' => 'wrong']),
+            'invalid_client',
+            'Client authentication failed.',
+            401,
+        );
+        $this->assertOAuthError(
+            $this->revocationRequest($kernel, ['client_id' => 'agent', 'client_secret' => 'secret-of-agent']),
+            'invalid_request',
+            'token is required.',
+        );
+        $this->assertOAuthError(
+            $this->revocationRequest($kernel, ['token' => 'token-of-agent', 'client_id' => 'other-agent', 'client_secret' => 'secret-of-other-agent']),
+            'invalid_grant',
+            'The token was issued to another client.',
+        );
+        $this->assertOAuthError(
+            $this->revocationRequest($kernel, ['token' => 'self-contained', 'token_type_hint' => 'access_token', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']),
+            'unsupported_token_type',
+            'This token type cannot be revoked.',
+        );
+    }
+
+    #[Test]
+    public function oauthRevocationEndpointIsNotServedWithoutTheHostAuthorization(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $this->assertEndpointNotFound($this->revocationRequest($kernel, ['token' => 'token-of-agent', 'client_id' => 'agent', 'client_secret' => 'secret-of-agent']));
+    }
+
+    #[Test]
+    public function oauthTokenEndpointChallengesAFailedBasicAuthentication(): void
+    {
+        $kernel = $this->bootKernel(['identity_linking' => true, 'oauth_authorization' => true]);
+        $this->bootstrapAndGenerateKey($kernel);
+        $redeem = ['grant_type' => 'authorization_code', 'code' => 'unused', 'redirect_uri' => 'https://agent.example/cb', 'code_verifier' => 'unused'];
+
+        $wrong = $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/token', 'POST', $redeem, [], [], ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('agent:wrong')]));
+        $this->assertOAuthError($wrong, 'invalid_client', 'Client authentication failed.', 401);
+        self::assertSame('Basic realm="https://shop.example"', $wrong->headers->get('WWW-Authenticate'));
+
+        $malformed = $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/token', 'POST', $redeem, [], [], ['HTTP_AUTHORIZATION' => 'Basic not-base64!']));
+        $this->assertOAuthError($malformed, 'invalid_client', 'The Basic authorization header is malformed.', 401);
+        self::assertSame('Basic realm="https://shop.example"', $malformed->headers->get('WWW-Authenticate'));
+
+        $mismatch = $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/token', 'POST', $redeem + ['client_id' => 'other-agent'], [], [], ['HTTP_AUTHORIZATION' => 'Basic ' . base64_encode('agent:secret-of-agent')]));
+        $this->assertOAuthError($mismatch, 'invalid_client', 'client_id does not match the authenticated client.', 401);
     }
 
     #[Test]
@@ -1097,9 +1372,17 @@ final class UcpSdkBundleKernelTest extends TestCase
         return $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/token', 'POST', $params));
     }
 
-    private function assertOAuthError(Response $response, string $error, string $description): void
+    /**
+     * @param array<string, string> $params
+     */
+    private function revocationRequest(BundleTestKernel $kernel, array $params): Response
     {
-        self::assertSame(400, $response->getStatusCode());
+        return $kernel->handle(Request::create('https://shop.example/ucp/v1/oauth/revoke', 'POST', $params));
+    }
+
+    private function assertOAuthError(Response $response, string $error, string $description, int $status = 400): void
+    {
+        self::assertSame($status, $response->getStatusCode());
         $body = json_decode((string) $response->getContent(), true, 512, \JSON_THROW_ON_ERROR);
         self::assertSame(['error' => $error, 'error_description' => $description], $body);
     }
@@ -1389,11 +1672,20 @@ final class BundleTestKernel extends Kernel
         }
 
         if (($this->options['identity_linking'] ?? false) === true) {
-            $container->register(IdentityLinkingProviderInterface::class, FakeIdentityLinkingProvider::class);
+            $container->register(IdentityLinkingProviderInterface::class, FakeIdentityLinkingProvider::class)
+                ->setArguments([($this->options['advertise_refresh'] ?? false) === true, ($this->options['gate_cart'] ?? false) === true]);
         }
 
         if (($this->options['oauth_authorization'] ?? false) === true) {
             $container->register(IdentityLinkingAuthorizationInterface::class, FakeIdentityLinkingAuthorization::class);
+        }
+
+        if (($this->options['token_verifier'] ?? false) === true) {
+            $container->register(FakeIdentityLinkingTokenVerifier::class);
+        }
+
+        if (($this->options['oauth_refresh'] ?? false) === true) {
+            $container->register(IdentityLinkingRefreshInterface::class, FakeIdentityLinkingRefresh::class);
         }
 
         if (($this->options['original_request_uri'] ?? false) === true) {
@@ -1563,9 +1855,22 @@ final class FakePermalinkProvider implements PermalinkProviderInterface
 /** @internal */
 final class FakeIdentityLinkingProvider implements IdentityLinkingProviderInterface
 {
+    public function __construct(
+        private readonly bool $advertiseRefresh = false,
+        private readonly bool $gateCart = false,
+    ) {
+    }
+
     public function authorizationServerMetadata(RequestContext $context): OAuthServerMetadata
     {
-        return new OAuthServerMetadata('https://shop.example', 'https://shop.example/ucp/v1/oauth/authorize', 'https://shop.example/ucp/v1/oauth/token', ['dev.ucp.shopping.order:read']);
+        return new OAuthServerMetadata(
+            'https://shop.example',
+            'https://shop.example/ucp/v1/oauth/authorize',
+            'https://shop.example/ucp/v1/oauth/token',
+            ['dev.ucp.shopping.order:read'],
+            grantTypesSupported: $this->advertiseRefresh ? ['authorization_code', 'refresh_token'] : ['authorization_code'],
+            tokenEndpointAuthMethodsSupported: ['client_secret_basic', 'client_secret_post', 'private_key_jwt'],
+        );
     }
 
     public function protectedResourceMetadata(RequestContext $context): ProtectedResourceMetadata
@@ -1575,7 +1880,7 @@ final class FakeIdentityLinkingProvider implements IdentityLinkingProviderInterf
 
     public function scopes(RequestContext $context): array
     {
-        return ['dev.ucp.shopping.order:read' => []];
+        return ['dev.ucp.shopping.order:read' => []] + ($this->gateCart ? ['dev.ucp.shopping.cart:manage' => []] : []);
     }
 
     public function providers(RequestContext $context): array
@@ -1588,7 +1893,10 @@ final class FakeIdentityLinkingProvider implements IdentityLinkingProviderInterf
  * @internal
  *
  * Accepts `https://agent.example/cb` for every client. Client `agent-denied` is refused,
- * `agent-login` has to sign in first, every other client is granted for `buyer-1`.
+ * `agent-login` has to sign in first, every other client is granted for `buyer-1`. A client
+ * authenticates with the secret `secret-of-{client_id}`, or as `agent` with the assertion
+ * `assertion-of-agent`. Revocation refuses `self-contained` as an unsupported type, refuses
+ * `token-of-{owner}` for any other client, and treats every other token as revoked.
  */
 final class FakeIdentityLinkingAuthorization implements IdentityLinkingAuthorizationInterface
 {
@@ -1606,9 +1914,59 @@ final class FakeIdentityLinkingAuthorization implements IdentityLinkingAuthoriza
         };
     }
 
+    public function authenticateClient(OAuthClientCredentials $credentials, RequestContext $context): ?string
+    {
+        return match ($credentials->method) {
+            OAuthClientAuthMethod::PrivateKeyJwt => $credentials->clientAssertion === 'assertion-of-agent' ? 'agent' : null,
+            default => $credentials->clientSecret === 'secret-of-' . $credentials->clientId ? $credentials->clientId : null,
+        };
+    }
+
     public function issueTokens(OAuthGrant $grant, RequestContext $context): OAuthTokenResponse
     {
-        return new OAuthTokenResponse('token-for-' . $grant->subject, 600, scope: $grant->scope);
+        return new OAuthTokenResponse('token-for-' . $grant->subject . '-to-' . $grant->clientId, 600, scope: $grant->scope);
+    }
+
+    public function revokeToken(OAuthRevocationRequest $request, RequestContext $context): OAuthRevocationOutcome
+    {
+        return match (true) {
+            $request->token === 'self-contained' => OAuthRevocationOutcome::UnsupportedTokenType,
+            str_starts_with($request->token, 'token-of-') && $request->token !== 'token-of-' . $request->clientId => OAuthRevocationOutcome::IssuedToAnotherClient,
+            default => OAuthRevocationOutcome::Revoked,
+        };
+    }
+}
+
+/**
+ * @internal
+ *
+ * `cart-token` stands for `buyer-1` with `cart:manage`, `order-token` for `buyer-1` with `order:read`
+ * only; every other token is invalid.
+ */
+final class FakeIdentityLinkingTokenVerifier implements IdentityLinkingTokenVerifierInterface
+{
+    public function verifyAccessToken(#[\SensitiveParameter] string $accessToken, RequestContext $context): ?BuyerIdentity
+    {
+        return match ($accessToken) {
+            'cart-token' => new BuyerIdentity('buyer-1', 'agent', ['dev.ucp.shopping.cart:manage']),
+            'order-token' => new BuyerIdentity('buyer-1', 'agent', ['dev.ucp.shopping.order:read']),
+            default => null,
+        };
+    }
+}
+
+/**
+ * @internal
+ *
+ * Redeems `refresh-of-{client_id}` for that client only, echoing the requested scope.
+ */
+final class FakeIdentityLinkingRefresh implements IdentityLinkingRefreshInterface
+{
+    public function refreshTokens(OAuthRefreshRequest $request, RequestContext $context): ?OAuthTokenResponse
+    {
+        return $request->refreshToken === 'refresh-of-' . $request->clientId
+            ? new OAuthTokenResponse('refreshed-token-to-' . $request->clientId, 600, scope: $request->scope)
+            : null;
     }
 }
 
