@@ -73,6 +73,7 @@ use Ucp\Sdk\Provider\PermalinkProviderInterface;
 use Ucp\Sdk\Repository\ManagedSigningKeyRepositoryInterface;
 use Ucp\Sdk\Repository\OAuthStateRepositoryInterface;
 use Ucp\Sdk\Repository\Record\OAuthStateRecord;
+use Ucp\Sdk\Repository\Record\SigningKeyRecord;
 use Ucp\Sdk\Security\DefaultSigningKeyManager;
 use Ucp\Sdk\Security\PkceVerifier;
 use Ucp\Sdk\Security\Rfc9421RequestSigner;
@@ -81,6 +82,7 @@ use Ucp\Sdk\Service\AgentProfileFetcherInterface;
 use Ucp\Sdk\Service\RuntimeConfigResolverInterface;
 use Ucp\Sdk\Service\SchemaValidatorInterface;
 use Ucp\Sdk\Service\SystemClock;
+use Ucp\Sdk\Symfony\Bridge\PublishedSigningKeysResolver;
 use Ucp\Sdk\Symfony\Bridge\RawRequestUriExtractor;
 use Ucp\Sdk\Symfony\Bridge\RequestUriExtractorInterface;
 use Ucp\Sdk\Symfony\Command\DevRequestCommand;
@@ -628,6 +630,20 @@ final class UcpSdkBundleKernelTest extends TestCase
     }
 
     #[Test]
+    public function aHostCanInjectThePublishedSigningKeysResolver(): void
+    {
+        $kernel = $this->bootKernel();
+        $this->bootstrapAndGenerateKey($kernel);
+
+        $resolver = $kernel->getContainer()->get(PublishedSigningKeysResolver::class);
+
+        self::assertInstanceOf(PublishedSigningKeysResolver::class, $resolver);
+        $directory = $resolver->resolve('https://shop.example/', null);
+        self::assertSame('https://shop.example/.well-known/ucp', $directory->uri);
+        self::assertSame(['default'], array_map(static fn ($published): string => $published->kid, $directory->keys));
+    }
+
+    #[Test]
     public function embeddedAlwaysSetsCspFrameAncestorsWithoutXFrameOptionsAndEnforcesCors(): void
     {
         $kernel = $this->bootKernel();
@@ -688,6 +704,32 @@ final class UcpSdkBundleKernelTest extends TestCase
         self::assertSame('no-store, private', $response->headers->get('Cache-Control'));
         self::assertSame('no-referrer', $response->headers->get('Referrer-Policy'));
         self::assertSame('noindex, nofollow', $response->headers->get('X-Robots-Tag'));
+    }
+
+    /**
+     * @return iterable<string, array{0: array<string, mixed>, 1: string}>
+     */
+    public static function refusalsBeforeAConfigurationExists(): iterable
+    {
+        yield 'transport disabled' => [['transports' => ['rest']], 'https://shop.example/ucp/embedded/cart/cart-1'];
+        yield 'version not served' => [['enabled_versions' => ['2026-08-25']], 'https://shop.example/ucp/2026-04-08/embedded/cart/cart-1'];
+        yield 'resolver refusal' => [['refusing_resolver' => true], 'https://shop.example/ucp/embedded/cart/cart-1'];
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('refusalsBeforeAConfigurationExists')]
+    public function aRefusedEmbeddedRequestStillCarriesAFrameAncestorsPolicyAndNoXFrameOptions(array $options, string $uri): void
+    {
+        $kernel = $this->bootKernel($options);
+
+        $response = $kernel->handle(Request::create($uri, 'GET'));
+
+        self::assertSame(404, $response->getStatusCode(), (string) $response->getContent());
+        self::assertSame("frame-ancestors 'none'", $response->headers->get('Content-Security-Policy'));
+        self::assertFalse($response->headers->has('X-Frame-Options'));
     }
 
     #[Test]
@@ -1543,7 +1585,7 @@ final class UcpSdkBundleKernelTest extends TestCase
         self::assertInstanceOf(ManagedSigningKeyRepositoryInterface::class, $repo);
         $manager = new DefaultSigningKeyManager();
         $key = $manager->generate('default', SignatureAlgorithm::Es256);
-        $repo->save(new \Ucp\Sdk\Repository\Record\SigningKeyRecord(
+        $repo->save(new SigningKeyRecord(
             $key->kid,
             $key->publicKeyPem,
             $key->privateKeyPem,
@@ -1646,7 +1688,7 @@ final class BundleTestKernel extends Kernel
                 'profile_cache_max_age' => is_int($this->options['profile_cache_max_age'] ?? null) ? $this->options['profile_cache_max_age'] : 300,
             ],
             'transport' => [
-                'enabled' => ['rest', 'a2a', 'embedded'],
+                'enabled' => is_array($this->options['transports'] ?? null) ? $this->options['transports'] : ['rest', 'a2a', 'embedded'],
                 'allowed_embedded_origins' => ['https://host.example'],
                 'embedded_frame_ancestors' => is_array($this->options['embedded_frame_ancestors'] ?? null) ? $this->options['embedded_frame_ancestors'] : [],
             ],
