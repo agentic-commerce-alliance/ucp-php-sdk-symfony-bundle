@@ -165,6 +165,62 @@ final class OpisSchemaValidatorTest extends TestCase
         self::assertSame([], $complete);
     }
 
+    /**
+     * A message `path` is an RFC 9535 JSONPath (`common/types/message_error.json`), as in the
+     * spec's own `$.line_items[0]`.
+     */
+    #[Test]
+    public function anArrayIndexIsABracketedIndexInThePath(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'create_checkout'),
+            ['line_items' => [['item' => ['id' => 'sku-1'], 'quantity' => 1], ['item' => ['id' => 'sku-2'], 'quantity' => 'two']]],
+        );
+
+        self::assertSame(['$.line_items[1].quantity'], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    #[Test]
+    public function aReverseDomainKeyIsABracketedNameInThePath(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'complete_checkout'),
+            ['payment' => new \stdClass(), 'signals' => ['dev.ucp.buyer_ip' => 5]],
+        );
+
+        self::assertSame(["$.signals['dev.ucp.buyer_ip']"], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    #[Test]
+    public function aQuoteAndABackslashInANameAreEscapedInThePath(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'complete_checkout'),
+            ['payment' => new \stdClass(), 'attribution' => ["it's\\a/b~c" => 5]],
+        );
+
+        self::assertSame(["$.attribution['it\\'s\\\\a/b~c']"], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    /**
+     * PHP turns the member name `"0"` into an integer key, so the path is decided by the payload:
+     * a member of an object stays a name.
+     */
+    #[Test]
+    public function aNumericMemberNameIsANameNotAnIndexInThePath(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'complete_checkout'),
+            json_decode('{"payment":{},"attribution":{"0":5}}', false, 512, \JSON_THROW_ON_ERROR),
+        );
+
+        self::assertSame(["$.attribution['0']"], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
     #[Test]
     #[DataProvider('versions')]
     public function anEmptyObjectMemberIsAnObjectToTheValidator(UcpProtocolVersion $version): void
@@ -178,6 +234,101 @@ final class OpisSchemaValidatorTest extends TestCase
         );
 
         self::assertSame([], $violations);
+    }
+
+    /**
+     * `fulfillment` is not a checkout field: the fulfillment extension adds it. The checkout is
+     * compiled with its extensions, so the field's shape is enforced; without them it was an
+     * unknown member that `additionalProperties: true` let through whatever it held.
+     */
+    #[Test]
+    #[DataProvider('versions')]
+    public function aMalformedExtensionFieldIsRejectedOnCheckoutCreate(UcpProtocolVersion $version): void
+    {
+        $violations = $this->validator->validate(
+            $version,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'create_checkout'),
+            ['line_items' => self::LINE_ITEMS, 'fulfillment' => 'garbage'],
+        );
+
+        self::assertSame(['$.fulfillment'], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    #[Test]
+    #[DataProvider('versions')]
+    public function aMalformedDiscountsFieldIsRejectedOnCartCreate(UcpProtocolVersion $version): void
+    {
+        $violations = $this->validator->validate(
+            $version,
+            new SchemaReference('shopping/cart.json', SchemaDirection::Request, 'create_cart'),
+            ['line_items' => self::LINE_ITEMS, 'discounts' => 42],
+        );
+
+        self::assertSame(['$.discounts'], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    /**
+     * `description` is required on a consent purpose but `ucp_request: omit`, so a buyer's consent
+     * carries only the decision and its source. ucp-schema v2.0.0 still required it once the
+     * extension was composed in.
+     */
+    #[Test]
+    public function aConsentDecisionWithoutDescriptionIsValidOnCheckoutCreate(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'create_checkout'),
+            [
+                'line_items' => self::LINE_ITEMS,
+                'buyer' => ['consent' => ['dev.ucp.consent.marketing' => ['granted' => true, 'source' => 'platform']]],
+            ],
+        );
+
+        self::assertSame([], $violations);
+    }
+
+    #[Test]
+    public function aConsentDecisionThatIsNotABooleanIsRejectedOnCheckoutCreate(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'create_checkout'),
+            [
+                'line_items' => self::LINE_ITEMS,
+                'buyer' => ['consent' => ['dev.ucp.consent.marketing' => ['granted' => 'yes', 'source' => 'platform']]],
+            ],
+        );
+
+        self::assertSame(["$.buyer.consent['dev.ucp.consent.marketing'].granted"], array_map(static fn ($violation): string => $violation->path, $violations));
+    }
+
+    /**
+     * Split payments would make `payment.instruments` required on complete. Base checkout leaves it
+     * optional, and the compiled set cannot tell whether split payments was negotiated, so the
+     * extension is not composed (CS2a): a complete without instruments is what base checkout accepts.
+     */
+    #[Test]
+    public function aCompleteWithoutInstrumentsIsValidBecauseSplitPaymentsIsNotComposed(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260825,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'complete_checkout'),
+            json_decode('{"payment":{}}', false, 512, \JSON_THROW_ON_ERROR),
+        );
+
+        self::assertSame([], $violations);
+    }
+
+    #[Test]
+    public function aLegacyConsentFlagThatIsNotABooleanIsRejectedOnCheckoutCreate(): void
+    {
+        $violations = $this->validator->validate(
+            UcpProtocolVersion::V20260408,
+            new SchemaReference('shopping/checkout.json', SchemaDirection::Request, 'create_checkout'),
+            ['line_items' => self::LINE_ITEMS, 'buyer' => ['consent' => ['marketing' => 'yes']]],
+        );
+
+        self::assertSame(['$.buyer.consent.marketing'], array_map(static fn ($violation): string => $violation->path, $violations));
     }
 
     #[Test]
